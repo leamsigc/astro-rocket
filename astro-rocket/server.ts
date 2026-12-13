@@ -1,8 +1,46 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
 import { WebSocketServer } from "ws";
 import http from "http";
+
+const MAX_SCORE = 10_000_000;
+const MAX_ENTRIES_PER_DAY = 1000;
+const MAX_ROOMS = 500;
+const MAX_NAME_LENGTH = 16;
+const MAX_COINS = 1_000_000;
+const LEADERBOARD_KEEP_DAYS = 60;
+const DIFFICULTIES = ["EASY", "NORMAL", "HARD"];
+
+/** Strip control characters and HTML-ish characters, trim and bound a display name. */
+function sanitizeName(value: unknown, fallback = "PILOT"): string {
+  if (typeof value !== "string") return fallback;
+  const clean = value
+    .replace(/[\x00-\x1F\x7F<>"'`&]/g, "")
+    .trim()
+    .slice(0, MAX_NAME_LENGTH);
+  return clean || fallback;
+}
+
+/** Keep only safe identifier characters for ids, skin ids, etc. */
+function sanitizeToken(value: unknown, fallback: string, maxLength = 32): string {
+  if (typeof value !== "string") return fallback;
+  const clean = value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, maxLength);
+  return clean || fallback;
+}
+
+function clampInt(value: unknown, min: number, max: number): number {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 
 interface LeaderboardRecord {
   id: string;
@@ -168,8 +206,22 @@ interface LeaderboardDb {
 function loadLeaderboardDb(): LeaderboardDb {
   try {
     if (fs.existsSync(LEADERBOARD_FILE)) {
-      const data = fs.readFileSync(LEADERBOARD_FILE, "utf-8");
-      return JSON.parse(data);
+      const data = JSON.parse(fs.readFileSync(LEADERBOARD_FILE, "utf-8"));
+      if (isPlainObject(data)) {
+        const daily: LeaderboardDb["daily"] = {};
+        if (isPlainObject(data.daily)) {
+          for (const [date, entries] of Object.entries(data.daily)) {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Array.isArray(entries)) {
+              daily[date] = entries.filter(
+                (e): e is LeaderboardRecord =>
+                  isPlainObject(e) && typeof e.userName === "string" && Number.isFinite(Number(e.score))
+              );
+            }
+          }
+        }
+        const yesterdayChampions = isPlainObject(data.yesterdayChampions) ? data.yesterdayChampions : {};
+        return { daily, yesterdayChampions };
+      }
     }
   } catch (err) {
     console.error("Error reading leaderboard file:", err);
@@ -179,33 +231,106 @@ function loadLeaderboardDb(): LeaderboardDb {
 
 function saveLeaderboardDb(db: LeaderboardDb) {
   try {
-    fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(db, null, 2), "utf-8");
+    // Atomic write so a crash mid-write cannot corrupt the leaderboard file.
+    const tmpFile = `${LEADERBOARD_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), "utf-8");
+    fs.renameSync(tmpFile, LEADERBOARD_FILE);
   } catch (err) {
     console.error("Error saving leaderboard file:", err);
   }
 }
 
+/** Keep only the most recent days so the data file cannot grow without bound. */
+function pruneLeaderboardDb(db: LeaderboardDb, keepDays = LEADERBOARD_KEEP_DAYS) {
+  const dates = Object.keys(db.daily).sort().reverse();
+  for (const date of dates.slice(keepDays)) {
+    delete db.daily[date];
+    delete db.yesterdayChampions[date];
+  }
+}
+
 const leaderboardDb = loadLeaderboardDb();
+pruneLeaderboardDb(leaderboardDb);
 
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
   const server = http.createServer(app);
+  const isProduction = process.env.NODE_ENV === "production";
 
-  app.use(express.json({ limit: '10mb' }));
+  // Only trust a proxy when explicitly deployed behind one, otherwise
+  // clients could spoof X-Forwarded-For to bypass rate limiting.
+  if (process.env.TRUST_PROXY === "true") {
+    app.set("trust proxy", 1);
+  }
+  app.disable("x-powered-by");
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        useDefaults: false,
+        directives: {
+          "default-src": ["'self'"],
+          // Vite dev injects inline scripts; production ships only bundled scripts.
+          "script-src": ["'self'", ...(isProduction ? [] : ["'unsafe-inline'"])],
+          // React inline styles + Tailwind runtime styles + Google Fonts CSS.
+          "style-src": ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+          "font-src": ["'self'", "https://fonts.gstatic.com"],
+          "img-src": ["'self'", "data:", "blob:"],
+          "media-src": ["'self'", "blob:"],
+          "connect-src": ["'self'", "ws:", "wss:"],
+          "worker-src": ["'self'", "blob:"],
+          "object-src": ["'none'"],
+          "base-uri": ["'self'"],
+          "form-action": ["'self'"],
+          "frame-ancestors": ["'none'"],
+        },
+      },
+      // Google Fonts cannot satisfy COEP, and the app loads them cross-origin.
+      crossOriginEmbedderPolicy: false,
+    })
+  );
+
+  // Leaderboard payloads are tiny; keep the request body small.
+  app.use(express.json({ limit: "16kb" }));
+
+  const apiLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many requests, slow down." },
+  });
+  const submitLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many score submissions, slow down." },
+  });
+  app.use("/api/", apiLimiter);
 
   // Daily Global Leaderboard Endpoints
   app.get("/api/leaderboard/daily", (req, res) => {
     try {
       const today = getTodayUtcString();
       const yesterday = getYesterdayUtcString();
-      const reqDate = (req.query.date as string) || today;
-      const playerId = req.query.playerId as string | undefined;
-      const userName = (req.query.userName as string | undefined)?.trim();
+      const rawDate = req.query.date;
+      const reqDate = typeof rawDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : today;
+      const playerId = typeof req.query.playerId === "string" ? sanitizeToken(req.query.playerId, "") : "";
+      const userName = typeof req.query.userName === "string" ? sanitizeName(req.query.userName, "") : "";
 
-      if (!leaderboardDb.daily[reqDate]) {
-        leaderboardDb.daily[reqDate] = generateSeedEntries(reqDate);
-        saveLeaderboardDb(leaderboardDb);
+      // Only today's leaderboard is generated on demand; arbitrary dates
+      // must not be able to create unbounded entries in the data file.
+      let dayEntries = leaderboardDb.daily[reqDate];
+      if (!dayEntries) {
+        if (reqDate === today) {
+          dayEntries = generateSeedEntries(today);
+          leaderboardDb.daily[today] = dayEntries;
+          saveLeaderboardDb(leaderboardDb);
+        } else {
+          dayEntries = [];
+        }
       }
 
       let yesterdayChamp = leaderboardDb.yesterdayChampions[yesterday];
@@ -221,7 +346,7 @@ async function startServer() {
         saveLeaderboardDb(leaderboardDb);
       }
 
-      const allEntries = [...leaderboardDb.daily[reqDate]];
+      const allEntries = [...dayEntries];
       allEntries.sort((a, b) => b.score - a.score);
 
       let playerRank: number | null = null;
@@ -252,15 +377,19 @@ async function startServer() {
       });
     } catch (e: any) {
       console.error("Leaderboard GET error:", e);
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: "Internal server error" });
     }
   });
 
-  app.post("/api/leaderboard/submit", (req, res) => {
+  app.post("/api/leaderboard/submit", submitLimiter, (req, res) => {
     try {
-      const { playerId, userName, score, difficulty, skinId, weaponId } = req.body;
-      const cleanScore = Math.max(0, Math.floor(Number(score) || 0));
-      const cleanName = (userName || "PILOT").toString().trim().slice(0, 16) || "PILOT";
+      const body = isPlainObject(req.body) ? req.body : {};
+      const cleanScore = clampInt(body.score, 0, MAX_SCORE);
+      const cleanName = sanitizeName(body.userName);
+      const cleanPlayerId = typeof body.playerId === "string" ? sanitizeToken(body.playerId, "", 64) : "";
+      const cleanDifficulty = DIFFICULTIES.includes(body.difficulty) ? body.difficulty : "NORMAL";
+      const cleanSkinId = sanitizeToken(body.skinId, "red");
+      const cleanWeaponId = body.weaponId == null ? null : sanitizeToken(body.weaponId, "laser");
 
       if (cleanScore <= 0) {
         return res.status(400).json({ error: "Score must be positive" });
@@ -272,10 +401,10 @@ async function startServer() {
       }
 
       const dayEntries = leaderboardDb.daily[today];
-      const existingIdx = dayEntries.findIndex(e => 
-        (playerId && e.playerId === playerId) || 
-        e.userName.toUpperCase() === cleanName.toUpperCase()
-      );
+      const matchesPlayer = (e: LeaderboardRecord) =>
+        (cleanPlayerId && e.playerId === cleanPlayerId) ||
+        e.userName.toUpperCase() === cleanName.toUpperCase();
+      const existingIdx = dayEntries.findIndex(matchesPlayer);
 
       let isNewDailyBest = false;
       const randomStation = DEFAULT_STATIONS[Math.floor(Math.random() * DEFAULT_STATIONS.length)];
@@ -284,9 +413,9 @@ async function startServer() {
         const existing = dayEntries[existingIdx];
         if (cleanScore > existing.score) {
           existing.score = cleanScore;
-          existing.difficulty = difficulty || existing.difficulty;
-          existing.skinId = skinId || existing.skinId;
-          existing.weaponId = weaponId !== undefined ? weaponId : existing.weaponId;
+          existing.difficulty = cleanDifficulty;
+          existing.skinId = cleanSkinId;
+          existing.weaponId = cleanWeaponId;
           existing.timestamp = Date.now();
           existing.userName = cleanName;
           isNewDailyBest = true;
@@ -294,39 +423,41 @@ async function startServer() {
       } else {
         dayEntries.push({
           id: `entry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          playerId: playerId || undefined,
+          playerId: cleanPlayerId || undefined,
           userName: cleanName,
           score: cleanScore,
-          difficulty: difficulty || "NORMAL",
-          skinId: skinId || "red",
-          weaponId: weaponId || null,
+          difficulty: cleanDifficulty,
+          skinId: cleanSkinId,
+          weaponId: cleanWeaponId,
           timestamp: Date.now(),
           station: randomStation
         });
         isNewDailyBest = true;
       }
 
-      // Sort descending
+      // Sort descending and bound the size of each day's leaderboard.
       dayEntries.sort((a, b) => b.score - a.score);
+      if (dayEntries.length > MAX_ENTRIES_PER_DAY) {
+        dayEntries.length = MAX_ENTRIES_PER_DAY;
+      }
+      pruneLeaderboardDb(leaderboardDb);
       saveLeaderboardDb(leaderboardDb);
 
-      const newRank = dayEntries.findIndex(e => 
-        (playerId && e.playerId === playerId) || 
-        e.userName.toUpperCase() === cleanName.toUpperCase()
-      ) + 1;
+      const rankIdx = dayEntries.findIndex(matchesPlayer);
+      const newRank = rankIdx >= 0 ? rankIdx + 1 : null;
 
       res.json({
         success: true,
         rank: newRank,
         score: cleanScore,
         isNewDailyBest,
-        isTop10: newRank <= 10,
+        isTop10: newRank !== null && newRank <= 10,
         totalPilots: dayEntries.length,
         leaderRecord: dayEntries[0]?.score || cleanScore
       });
     } catch (e: any) {
       console.error("Leaderboard SUBMIT error:", e);
-      res.status(500).json({ error: e.message });
+      res.status(500).json({ error: "Internal server error" });
     }
   });
 
@@ -345,12 +476,18 @@ async function startServer() {
       });
       res.json({ history });
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      console.error("Leaderboard HISTORY error:", e);
+      res.status(500).json({ error: "Internal server error" });
     }
   });
 
+  // Unknown API routes should return JSON, not the SPA fallback.
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Not found" });
+  });
+
   // WebSocket for Multiplayer
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const rooms = new Map<string, any>();
 
   wss.on("connection", async (clientWs, request) => {
@@ -359,12 +496,34 @@ async function startServer() {
     if (pathname === '/ws/multiplayer') {
       let currentRoom: string | null = null;
       let playerId: string | null = null;
+      let messageCount = 0;
+      let windowStart = Date.now();
+
+      clientWs.on("error", (err) => {
+        // Without this listener a socket error would crash the process.
+        console.error("WS socket error:", err.message);
+      });
 
       clientWs.on("message", (message) => {
+        const now = Date.now();
+        if (now - windowStart >= 10_000) {
+          windowStart = now;
+          messageCount = 0;
+        }
+        if (++messageCount > 1200) {
+          clientWs.close(1008, "Rate limit exceeded");
+          return;
+        }
+
         try {
           const data = JSON.parse(message.toString());
+          if (!isPlainObject(data)) return;
           
           if (data.type === 'create_room') {
+            if (rooms.size >= MAX_ROOMS) {
+              clientWs.send(JSON.stringify({ type: 'error', message: 'Server is at capacity, try again later.' }));
+              return;
+            }
             let roomId;
             do {
               roomId = Math.random().toString(36).substring(2, 6).toUpperCase();
@@ -373,7 +532,16 @@ async function startServer() {
             playerId = Math.random().toString(36).substring(2, 9);
             const room = {
               id: roomId,
-              p1: { id: playerId, name: data.name, coins: data.coins || 0, skinId: data.skinId, weaponId: data.weaponId, ready: false, bet: 0, ws: clientWs },
+              p1: {
+                id: playerId,
+                name: sanitizeName(data.name),
+                coins: clampInt(data.coins, 0, MAX_COINS),
+                skinId: sanitizeToken(data.skinId, 'red'),
+                weaponId: data.weaponId == null ? null : sanitizeToken(data.weaponId, 'laser'),
+                ready: false,
+                bet: 0,
+                ws: clientWs
+              },
               p2: null,
               gameState: 'lobby'
             };
@@ -400,11 +568,21 @@ async function startServer() {
           }
           
           else if (data.type === 'join_room') {
-            const room = rooms.get(data.roomId);
+            const requestedRoom = typeof data.roomId === 'string' ? data.roomId.toUpperCase().slice(0, 8) : '';
+            const room = rooms.get(requestedRoom);
             if (room && !room.p2) {
               playerId = Math.random().toString(36).substring(2, 9);
-              room.p2 = { id: playerId, name: data.name, coins: data.coins || 0, skinId: data.skinId, weaponId: data.weaponId, ready: false, bet: 0, ws: clientWs };
-              currentRoom = data.roomId;
+              room.p2 = {
+                id: playerId,
+                name: sanitizeName(data.name),
+                coins: clampInt(data.coins, 0, MAX_COINS),
+                skinId: sanitizeToken(data.skinId, 'red'),
+                weaponId: data.weaponId == null ? null : sanitizeToken(data.weaponId, 'laser'),
+                ready: false,
+                bet: 0,
+                ws: clientWs
+              };
+              currentRoom = requestedRoom;
               
               const roomSummary = { 
                 id: room.id, 
@@ -429,20 +607,26 @@ async function startServer() {
             if (p) {
               // Validate bet if changing
               if (data.bet !== undefined) {
-                if (data.bet > p.coins) {
+                const requestedBet = Math.floor(Number(data.bet));
+                if (!Number.isFinite(requestedBet) || requestedBet < 0) {
+                  clientWs.send(JSON.stringify({ type: 'error', message: 'Invalid stake.' }));
+                  return;
+                }
+                if (requestedBet > p.coins) {
                   clientWs.send(JSON.stringify({ type: 'error', message: 'Insufficient coins for this stake.' }));
                   return;
                 }
-                if (other && data.bet > other.coins) {
+                if (other && requestedBet > other.coins) {
                   clientWs.send(JSON.stringify({ type: 'error', message: 'Rival has insufficient coins for this stake.' }));
                   return;
                 }
-                p.bet = data.bet;
+                p.bet = requestedBet;
               }
 
-              p.ready = data.ready ?? p.ready;
-              p.skinId = data.skinId ?? p.skinId;
-              p.weaponId = data.weaponId ?? p.weaponId;
+              if (typeof data.ready === 'boolean') p.ready = data.ready;
+              p.skinId = sanitizeToken(data.skinId, p.skinId);
+              if (data.weaponId === null) p.weaponId = null;
+              else if (data.weaponId !== undefined) p.weaponId = sanitizeToken(data.weaponId, p.weaponId ?? 'laser');
 
               if (room.p1.ready && room.p2?.ready && room.p1.bet === room.p2.bet) {
                 room.gameState = 'playing';
@@ -572,6 +756,14 @@ export function removeStyle(id) {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Final error handler: never leak stack traces or internal messages.
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error("Request error:", err?.message || err);
+    if (res.headersSent) return;
+    const status = Number(err?.status) || 500;
+    res.status(status).json({ error: status >= 500 ? "Internal server error" : "Bad request" });
+  });
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
