@@ -24,6 +24,9 @@ dist-ssr
 # Test coverage
 coverage
 
+# Local database
+*.sqlite*
+
 # Deployment
 .netlify
 .vercel

@@ -8,7 +8,7 @@ The game is a React single-page app served by a small Express server that also p
 
 - Arcade space combat with missions, bosses, and a story mode
 - Ship, astronaut and equipment customization with an in-game store
-- Daily global leaderboard (persisted to JSON on the server)
+- Daily global leaderboard (stored in SQLite on the server)
 - Two-player multiplayer lobby over WebSockets
 - Touch controls for mobile
 - Runs as a static site or as a full server (Docker)
@@ -19,7 +19,7 @@ The game is a React single-page app served by a small Express server that also p
 | --- | --- |
 | UI | React 19, TypeScript |
 | Build | Vite 6, esbuild, Tailwind CSS (compiled at build time) |
-| Server | Express 5, `ws` (WebSockets) |
+| Server | Express 5, `ws` (WebSockets), SQLite (built-in `node:sqlite`) |
 | Runtime | Node.js 22 |
 | Container | Docker (multi-stage, Alpine, non-root) |
 | CI | GitHub Actions |
@@ -65,7 +65,7 @@ npm run dev        # http://localhost:3000
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP/WebSocket port |
-| `DATA_DIR` | working directory | Where `leaderboard_data.json` is stored |
+| `DATA_DIR` | working directory | Where `leaderboard.sqlite` is stored |
 | `TRUST_PROXY` | `false` | Set to `true` only when running behind a reverse proxy (needed for correct rate limiting) |
 | `NODE_ENV` | - | Set to `production` to serve the built app |
 
@@ -81,7 +81,26 @@ docker run --rm -p 3000:3000 \
   astro-rocket
 ```
 
-Open http://localhost:3000. The `astro-rocket-data` volume keeps the leaderboard across restarts. The container runs as the non-root `node` user and exposes a healthcheck on `/api/leaderboard/history`.
+Open http://localhost:3000. The `astro-rocket-data` volume keeps the SQLite leaderboard across restarts. The container runs as the non-root `node` user and exposes a healthcheck on `/api/leaderboard/history`.
+
+> Upgrading from the JSON version? On first start the server imports `leaderboard_data.json` from `DATA_DIR` into SQLite automatically (once).
+
+## Deploying on Coolify
+
+The repository includes a `docker-compose.yml` at the root, ready for Coolify's **Docker Compose** resource type. It builds the image, exposes port `3000`, mounts the data volume and sets `TRUST_PROXY=true`.
+
+1. **Resource**: in Coolify, create a new resource -> Docker Compose -> connect this repository (or use the Dockerfile/image options below).
+2. **Port - this is what causes 503s**: Coolify routes traffic to the port in the *Ports Exposes* setting, and the app listens on `PORT` (default `3000`). Both must match:
+   - Either leave `PORT` unset and set *Ports Exposes* to `3000` (recommended),
+   - or set both to the same number (e.g. `PORT=80` and *Ports Exposes* `80`).
+
+   If the logs say `Server running on http://localhost:80` but Coolify expects `3000` (or vice versa), the proxy has nothing to connect to and returns 503.
+3. **Persistent storage**: with the compose file this is already configured. Otherwise add a volume mounted at `/app/data` so the SQLite leaderboard survives redeploys. Use a Docker volume rather than a bind mount, or make sure the host directory is writable by UID `1000` (the `node` user the container runs as).
+4. **Environment variables** (all optional - nothing is required to start):
+   - `TRUST_PROXY=true` - recommended when running behind Coolify's reverse proxy, so rate limiting sees real client IPs instead of the proxy's.
+   - `PORT` - only if you want a port other than `3000` (must match *Ports Exposes*).
+   - `DATA_DIR` - defaults to `/app/data` in the image.
+5. **Healthcheck**: the image already defines one on `/api/leaderboard/history` that follows `PORT`. If Coolify shows the container as unhealthy, the port mismatch above is the usual cause.
 
 ## CI
 
@@ -114,7 +133,7 @@ Implemented:
 Known limitations (by design of a client-side game):
 
 - Scores and multiplayer state come from the client, so a determined cheater can forge them. A trusted leaderboard would need server-authoritative gameplay.
-- The leaderboard is stored in a JSON file, so the server is meant to run as a single instance.
+- The leaderboard lives in a local SQLite file: run a single instance (or move to a shared database) when scaling horizontally.
 
 ## License
 

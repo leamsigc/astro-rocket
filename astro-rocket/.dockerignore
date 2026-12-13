@@ -16,6 +16,7 @@ dist-ssr
 
 # Local/runtime data (persist via a volume mounted at /app/data)
 leaderboard_data.json
+*.sqlite*
 
 # AI Studio / tooling artifacts not needed to build
 .aistudio

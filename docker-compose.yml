@@ -1,0 +1,34 @@
+# Astro Rocket - Docker Compose
+#
+# Used by Coolify (Docker Compose resource) and locally with:
+#   docker compose up -d --build
+#
+# The app listens on PORT (3000) and persists the SQLite leaderboard in
+# the astro-rocket-data volume mounted at /app/data.
+
+services:
+  astro-rocket:
+    build:
+      context: ./astro-rocket
+      dockerfile: Dockerfile
+    image: astro-rocket:latest
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      DATA_DIR: /app/data
+      # Set to true when running behind a reverse proxy (Coolify, Traefik,
+      # Caddy, nginx...) so rate limiting sees real client IPs.
+      # Keep false when the container is directly exposed.
+      TRUST_PROXY: "true"
+    # Coolify's proxy reaches the container over the Docker network, so
+    # publishing the port is not required there.
+    expose:
+      - "3000"
+    # For plain local use, comment out `expose` above and uncomment this:
+    # ports:
+    #   - "3000:3000"
+    volumes:
+      - astro-rocket-data:/app/data
+
+volumes:
+  astro-rocket-data:

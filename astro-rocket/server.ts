@@ -3,6 +3,7 @@ import path from "path";
 import fs from "fs";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
+import { DatabaseSync } from "node:sqlite";
 import { WebSocketServer } from "ws";
 import http from "http";
 
@@ -55,7 +56,8 @@ interface LeaderboardRecord {
 }
 
 const DATA_DIR = process.env.DATA_DIR || process.cwd();
-const LEADERBOARD_FILE = path.join(DATA_DIR, "leaderboard_data.json");
+const DB_FILE = path.join(DATA_DIR, "leaderboard.sqlite");
+const LEGACY_JSON_FILE = path.join(DATA_DIR, "leaderboard_data.json");
 try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 } catch {
@@ -198,59 +200,195 @@ function generateSeedEntries(dateStr: string): LeaderboardRecord[] {
   ];
 }
 
-interface LeaderboardDb {
-  daily: { [date: string]: LeaderboardRecord[] };
-  yesterdayChampions: { [date: string]: { userName: string; score: number; date: string; skinId: string; station: string } };
+interface DailyEntryRow {
+  id: string;
+  player_id: string | null;
+  user_name: string;
+  score: number;
+  difficulty: string;
+  skin_id: string;
+  weapon_id: string | null;
+  timestamp: number;
+  station: string;
 }
 
-function loadLeaderboardDb(): LeaderboardDb {
+interface ChampionRow {
+  date: string;
+  user_name: string;
+  score: number;
+  skin_id: string;
+  station: string;
+}
+
+const db = new DatabaseSync(DB_FILE);
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA busy_timeout = 5000;
+
+  CREATE TABLE IF NOT EXISTS daily_entries (
+    id TEXT PRIMARY KEY,
+    date TEXT NOT NULL,
+    player_id TEXT,
+    user_name TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    difficulty TEXT NOT NULL,
+    skin_id TEXT NOT NULL,
+    weapon_id TEXT,
+    timestamp INTEGER NOT NULL,
+    station TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_daily_entries_date_score ON daily_entries (date, score DESC);
+  CREATE INDEX IF NOT EXISTS idx_daily_entries_date_name ON daily_entries (date, user_name);
+  CREATE INDEX IF NOT EXISTS idx_daily_entries_date_player ON daily_entries (date, player_id);
+
+  CREATE TABLE IF NOT EXISTS yesterday_champions (
+    date TEXT PRIMARY KEY,
+    user_name TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    skin_id TEXT NOT NULL,
+    station TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`);
+
+function withTransaction<T>(fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
   try {
-    if (fs.existsSync(LEADERBOARD_FILE)) {
-      const data = JSON.parse(fs.readFileSync(LEADERBOARD_FILE, "utf-8"));
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+const insertEntryStmt = db.prepare(`
+  INSERT OR IGNORE INTO daily_entries
+    (id, date, player_id, user_name, score, difficulty, skin_id, weapon_id, timestamp, station)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+/** Import leaderboard_data.json (from the pre-SQLite version) exactly once. */
+function importLegacyJsonIfNeeded() {
+  const imported = db.prepare("SELECT value FROM meta WHERE key = 'legacy_json_imported'").get();
+  if (imported) return;
+  try {
+    if (fs.existsSync(LEGACY_JSON_FILE)) {
+      const data = JSON.parse(fs.readFileSync(LEGACY_JSON_FILE, "utf-8"));
       if (isPlainObject(data)) {
-        const daily: LeaderboardDb["daily"] = {};
-        if (isPlainObject(data.daily)) {
-          for (const [date, entries] of Object.entries(data.daily)) {
-            if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Array.isArray(entries)) {
-              daily[date] = entries.filter(
-                (e): e is LeaderboardRecord =>
-                  isPlainObject(e) && typeof e.userName === "string" && Number.isFinite(Number(e.score))
+        withTransaction(() => {
+          if (isPlainObject(data.daily)) {
+            for (const [date, entries] of Object.entries(data.daily)) {
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Array.isArray(entries)) continue;
+              for (const e of entries) {
+                if (!isPlainObject(e) || typeof e.userName !== "string") continue;
+                insertEntryStmt.run(
+                  typeof e.id === "string" ? e.id.slice(0, 64) : `legacy-${date}-${Math.random().toString(36).slice(2)}`,
+                  date,
+                  typeof e.playerId === "string" ? e.playerId.slice(0, 64) : null,
+                  sanitizeName(e.userName),
+                  clampInt(e.score, 0, MAX_SCORE),
+                  DIFFICULTIES.includes(e.difficulty) ? e.difficulty : "NORMAL",
+                  sanitizeToken(e.skinId, "red"),
+                  e.weaponId == null ? null : sanitizeToken(e.weaponId, "laser"),
+                  clampInt(e.timestamp, 0, Number.MAX_SAFE_INTEGER),
+                  sanitizeName(e.station, "ORBITAL-7")
+                );
+              }
+            }
+          }
+          if (isPlainObject(data.yesterdayChampions)) {
+            const insertChampion = db.prepare(`
+              INSERT OR IGNORE INTO yesterday_champions (date, user_name, score, skin_id, station)
+              VALUES (?, ?, ?, ?, ?)
+            `);
+            for (const [date, c] of Object.entries(data.yesterdayChampions)) {
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isPlainObject(c)) continue;
+              insertChampion.run(
+                date,
+                sanitizeName(c.userName),
+                clampInt(c.score, 0, MAX_SCORE),
+                sanitizeToken(c.skinId, "purple"),
+                sanitizeName(c.station, "ORBITAL-7")
               );
             }
           }
-        }
-        const yesterdayChampions = isPlainObject(data.yesterdayChampions) ? data.yesterdayChampions : {};
-        return { daily, yesterdayChampions };
+        });
+        console.log("Imported legacy leaderboard_data.json into SQLite.");
       }
     }
   } catch (err) {
-    console.error("Error reading leaderboard file:", err);
+    console.error("Legacy leaderboard import skipped:", err);
   }
-  return { daily: {}, yesterdayChampions: {} };
+  db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_json_imported', ?)").run(new Date().toISOString());
 }
 
-function saveLeaderboardDb(db: LeaderboardDb) {
-  try {
-    // Atomic write so a crash mid-write cannot corrupt the leaderboard file.
-    const tmpFile = `${LEADERBOARD_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), "utf-8");
-    fs.renameSync(tmpFile, LEADERBOARD_FILE);
-  } catch (err) {
-    console.error("Error saving leaderboard file:", err);
-  }
+importLegacyJsonIfNeeded();
+
+function getDailyEntries(date: string): LeaderboardRecord[] {
+  const rows = db
+    .prepare("SELECT * FROM daily_entries WHERE date = ? ORDER BY score DESC, timestamp ASC")
+    .all(date) as unknown as DailyEntryRow[];
+  return rows.map((row) => ({
+    id: row.id,
+    playerId: row.player_id ?? undefined,
+    userName: row.user_name,
+    score: row.score,
+    difficulty: row.difficulty,
+    skinId: row.skin_id,
+    weaponId: row.weapon_id,
+    timestamp: row.timestamp,
+    station: row.station,
+  }));
 }
 
-/** Keep only the most recent days so the data file cannot grow without bound. */
-function pruneLeaderboardDb(db: LeaderboardDb, keepDays = LEADERBOARD_KEEP_DAYS) {
-  const dates = Object.keys(db.daily).sort().reverse();
-  for (const date of dates.slice(keepDays)) {
-    delete db.daily[date];
-    delete db.yesterdayChampions[date];
-  }
+/** Seed today's leaderboard with the fake rivals when it is empty. */
+function seedDailyIfEmpty(date: string) {
+  const row = db.prepare("SELECT COUNT(*) AS count FROM daily_entries WHERE date = ?").get(date) as unknown as { count: number };
+  if (row.count > 0) return;
+  withTransaction(() => {
+    for (const e of generateSeedEntries(date)) {
+      insertEntryStmt.run(e.id, date, e.playerId ?? null, e.userName, e.score, e.difficulty, e.skinId, e.weaponId ?? null, e.timestamp, e.station);
+    }
+  });
 }
 
-const leaderboardDb = loadLeaderboardDb();
-pruneLeaderboardDb(leaderboardDb);
+function getOrCreateYesterdayChampion(date: string) {
+  let row = db.prepare("SELECT * FROM yesterday_champions WHERE date = ?").get(date) as unknown as ChampionRow | undefined;
+  if (!row) {
+    db.prepare("INSERT OR IGNORE INTO yesterday_champions (date, user_name, score, skin_id, station) VALUES (?, ?, ?, ?, ?)")
+      .run(date, "STELLAR_PHOENIX", 15420, "purple", "ORBITAL-7");
+    row = db.prepare("SELECT * FROM yesterday_champions WHERE date = ?").get(date) as unknown as ChampionRow;
+  }
+  return { userName: row.user_name, score: row.score, date, skinId: row.skin_id, station: row.station };
+}
+
+function findPlayerEntry(date: string, playerId: string, userName: string) {
+  return db
+    .prepare(`
+      SELECT id, score FROM daily_entries
+      WHERE date = ? AND ((player_id IS NOT NULL AND player_id = ?) OR UPPER(user_name) = UPPER(?))
+      ORDER BY score DESC LIMIT 1
+    `)
+    .get(date, playerId || null, userName) as unknown as { id: string; score: number } | undefined;
+}
+
+function pruneOldData(keepDays = LEADERBOARD_KEEP_DAYS) {
+  const cutoff = new Date();
+  cutoff.setUTCDate(cutoff.getUTCDate() - keepDays);
+  const cutoffStr = cutoff.toISOString().split("T")[0];
+  db.prepare("DELETE FROM daily_entries WHERE date < ?").run(cutoffStr);
+  db.prepare("DELETE FROM yesterday_champions WHERE date < ?").run(cutoffStr);
+}
+
+pruneOldData();
 
 async function startServer() {
   const app = express();
@@ -321,30 +459,12 @@ async function startServer() {
       const userName = typeof req.query.userName === "string" ? sanitizeName(req.query.userName, "") : "";
 
       // Only today's leaderboard is generated on demand; arbitrary dates
-      // must not be able to create unbounded entries in the data file.
-      let dayEntries = leaderboardDb.daily[reqDate];
-      if (!dayEntries) {
-        if (reqDate === today) {
-          dayEntries = generateSeedEntries(today);
-          leaderboardDb.daily[today] = dayEntries;
-          saveLeaderboardDb(leaderboardDb);
-        } else {
-          dayEntries = [];
-        }
+      // must not be able to create unbounded entries in the database.
+      if (reqDate === today && getDailyEntries(today).length === 0) {
+        seedDailyIfEmpty(today);
       }
-
-      let yesterdayChamp = leaderboardDb.yesterdayChampions[yesterday];
-      if (!yesterdayChamp) {
-        yesterdayChamp = {
-          userName: "STELLAR_PHOENIX",
-          score: 15420,
-          date: yesterday,
-          skinId: "purple",
-          station: "ORBITAL-7"
-        };
-        leaderboardDb.yesterdayChampions[yesterday] = yesterdayChamp;
-        saveLeaderboardDb(leaderboardDb);
-      }
+      const dayEntries = getDailyEntries(reqDate);
+      const yesterdayChamp = getOrCreateYesterdayChampion(yesterday);
 
       const allEntries = [...dayEntries];
       allEntries.sort((a, b) => b.score - a.score);
@@ -396,55 +516,55 @@ async function startServer() {
       }
 
       const today = getTodayUtcString();
-      if (!leaderboardDb.daily[today]) {
-        leaderboardDb.daily[today] = generateSeedEntries(today);
-      }
+      seedDailyIfEmpty(today);
 
-      const dayEntries = leaderboardDb.daily[today];
-      const matchesPlayer = (e: LeaderboardRecord) =>
-        (cleanPlayerId && e.playerId === cleanPlayerId) ||
-        e.userName.toUpperCase() === cleanName.toUpperCase();
-      const existingIdx = dayEntries.findIndex(matchesPlayer);
-
-      let isNewDailyBest = false;
       const randomStation = DEFAULT_STATIONS[Math.floor(Math.random() * DEFAULT_STATIONS.length)];
+      let isNewDailyBest = false;
 
-      if (existingIdx >= 0) {
-        const existing = dayEntries[existingIdx];
-        if (cleanScore > existing.score) {
-          existing.score = cleanScore;
-          existing.difficulty = cleanDifficulty;
-          existing.skinId = cleanSkinId;
-          existing.weaponId = cleanWeaponId;
-          existing.timestamp = Date.now();
-          existing.userName = cleanName;
+      withTransaction(() => {
+        const existing = findPlayerEntry(today, cleanPlayerId, cleanName);
+        if (existing) {
+          if (cleanScore > existing.score) {
+            db.prepare(`
+              UPDATE daily_entries
+              SET score = ?, difficulty = ?, skin_id = ?, weapon_id = ?, timestamp = ?, user_name = ?
+              WHERE id = ?
+            `).run(cleanScore, cleanDifficulty, cleanSkinId, cleanWeaponId, Date.now(), cleanName, existing.id);
+            isNewDailyBest = true;
+          }
+        } else {
+          insertEntryStmt.run(
+            `entry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+            today,
+            cleanPlayerId || null,
+            cleanName,
+            cleanScore,
+            cleanDifficulty,
+            cleanSkinId,
+            cleanWeaponId,
+            Date.now(),
+            randomStation
+          );
           isNewDailyBest = true;
         }
-      } else {
-        dayEntries.push({
-          id: `entry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          playerId: cleanPlayerId || undefined,
-          userName: cleanName,
-          score: cleanScore,
-          difficulty: cleanDifficulty,
-          skinId: cleanSkinId,
-          weaponId: cleanWeaponId,
-          timestamp: Date.now(),
-          station: randomStation
-        });
-        isNewDailyBest = true;
-      }
 
-      // Sort descending and bound the size of each day's leaderboard.
-      dayEntries.sort((a, b) => b.score - a.score);
-      if (dayEntries.length > MAX_ENTRIES_PER_DAY) {
-        dayEntries.length = MAX_ENTRIES_PER_DAY;
-      }
-      pruneLeaderboardDb(leaderboardDb);
-      saveLeaderboardDb(leaderboardDb);
+        // Bound the size of each day's leaderboard to the best entries.
+        db.prepare(`
+          DELETE FROM daily_entries WHERE date = ? AND id NOT IN (
+            SELECT id FROM daily_entries WHERE date = ? ORDER BY score DESC, timestamp ASC LIMIT ?
+          )
+        `).run(today, today, MAX_ENTRIES_PER_DAY);
+      });
 
-      const rankIdx = dayEntries.findIndex(matchesPlayer);
-      const newRank = rankIdx >= 0 ? rankIdx + 1 : null;
+      pruneOldData();
+
+      const playerEntry = findPlayerEntry(today, cleanPlayerId, cleanName);
+      const rankRow = playerEntry
+        ? (db.prepare("SELECT COUNT(*) + 1 AS rank FROM daily_entries WHERE date = ? AND score > ?").get(today, playerEntry.score) as unknown as { rank: number })
+        : undefined;
+      const totalRow = db.prepare("SELECT COUNT(*) AS total FROM daily_entries WHERE date = ?").get(today) as unknown as { total: number };
+      const leaderRow = db.prepare("SELECT MAX(score) AS top FROM daily_entries WHERE date = ?").get(today) as unknown as { top: number | null };
+      const newRank = rankRow ? rankRow.rank : null;
 
       res.json({
         success: true,
@@ -452,8 +572,8 @@ async function startServer() {
         score: cleanScore,
         isNewDailyBest,
         isTop10: newRank !== null && newRank <= 10,
-        totalPilots: dayEntries.length,
-        leaderRecord: dayEntries[0]?.score || cleanScore
+        totalPilots: totalRow.total,
+        leaderRecord: leaderRow.top ?? cleanScore
       });
     } catch (e: any) {
       console.error("Leaderboard SUBMIT error:", e);
@@ -464,11 +584,13 @@ async function startServer() {
   // Archive / Past days
   app.get("/api/leaderboard/history", (req, res) => {
     try {
-      const dates = Object.keys(leaderboardDb.daily).sort().reverse();
-      const history = dates.map(d => {
-        const entries = [...leaderboardDb.daily[d]].sort((a, b) => b.score - a.score);
+      const dates = db
+        .prepare("SELECT DISTINCT date FROM daily_entries ORDER BY date DESC")
+        .all() as unknown as { date: string }[];
+      const history = dates.map(({ date }) => {
+        const entries = getDailyEntries(date);
         return {
-          date: d,
+          date,
           winner: entries[0] || null,
           totalEntries: entries.length,
           top3: entries.slice(0, 3)
