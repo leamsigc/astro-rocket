@@ -1,0 +1,6 @@
+{
+  "name": "Astro Rocket",
+  "description": "A pixel-style space shooter. Pilot your rocket with unique A/D controls, complete missions, and earn coins for new designs.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

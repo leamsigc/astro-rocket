@@ -1,0 +1,109 @@
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Astro Rocket</title>
+    <meta name="description" content="A pixel-style space shooter. Pilot your rocket with unique A/D controls, complete missions, and earn coins for new designs." />
+    <meta property="og:title" content="Astro Rocket" />
+    <meta property="og:description" content="A pixel-style space shooter. Pilot your rocket with unique A/D controls, complete missions, and earn coins for new designs." />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&family=Rajdhani:wght@300;500;700&display=swap');
+      html, body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        overscroll-behavior: none;
+        touch-action: manipulation;
+        background-color: #020617;
+        font-family: 'Rajdhani', sans-serif;
+        color: white;
+      }
+      .font-orbitron {
+        font-family: 'Orbitron', sans-serif;
+      }
+      canvas {
+        display: block;
+      }
+      @keyframes stamp {
+        0% { transform: scale(4); opacity: 0; filter: blur(10px); }
+        70% { transform: scale(0.9); opacity: 1; filter: blur(0px); }
+        100% { transform: scale(1); opacity: 1; }
+      }
+      .animate-stamp {
+        animation: stamp 0.4s cubic-bezier(0.165, 0.84, 0.44, 1) forwards;
+      }
+      @keyframes beam {
+        0% { transform: scaleX(0); opacity: 0; }
+        15% { transform: scaleX(1.2); opacity: 0.8; }
+        85% { transform: scaleX(1.5); opacity: 0.9; }
+        100% { transform: scaleX(0); opacity: 0; }
+      }
+      .animate-beam {
+        animation: beam 1.5s ease-in-out forwards;
+      }
+      @keyframes particle-up {
+        0% { transform: translateY(0) scale(1); opacity: 1; }
+        100% { transform: translateY(-200px) scale(0); opacity: 0; }
+      }
+      .animate-particle {
+        animation: particle-up 1s infinite linear;
+      }
+      @keyframes flicker {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.3; }
+      }
+      .animate-flicker {
+        animation: flicker 0.1s infinite;
+      }
+      @keyframes drift {
+        0% { transform: translate(-100px, -100px) rotate(0deg); }
+        100% { transform: translate(calc(100vw + 100px), calc(100vh + 100px)) rotate(360deg); }
+      }
+      .asteroid-drift {
+        animation: drift 15s linear infinite;
+      }
+      .scrollbar-hide::-webkit-scrollbar {
+        display: none;
+      }
+      .scrollbar-hide {
+        -ms-overflow-style: none;
+        scrollbar-width: none;
+      }
+      @keyframes loading {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(250%); }
+      }
+      @keyframes arrow-float {
+        0%, 100% { transform: translateY(0px); }
+        50% { transform: translateY(-6px); }
+      }
+      .animate-arrow-float {
+        animation: arrow-float 1.8s ease-in-out infinite;
+      }
+      @keyframes arrow-nudge-left {
+        0%, 100% { transform: translateX(0px); }
+        50% { transform: translateX(-5px); }
+      }
+      .animate-arrow-nudge-left {
+        animation: arrow-nudge-left 1.6s ease-in-out infinite;
+      }
+    </style>
+  <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@^19.2.3",
+    "react/": "https://esm.sh/react@^19.2.3/",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
+    "@google/genai": "https://esm.sh/@google/genai@^1.35.0"
+  }
+}
+</script>
+</head>
+  <body>
+    <div id="root"></div>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>

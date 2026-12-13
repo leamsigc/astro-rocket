@@ -1,0 +1,115 @@
+{
+  "daily": {
+    "2026-10-14": [
+      {
+        "id": "seed-1-2026-10-14",
+        "userName": "NOVA_COMMANDER",
+        "score": 12450,
+        "difficulty": "HARD",
+        "skinId": "purple",
+        "weaponId": "laser",
+        "timestamp": 1791997332661,
+        "station": "ORBITAL-7"
+      },
+      {
+        "id": "seed-2-2026-10-14",
+        "userName": "CYBER_ACE",
+        "score": 9880,
+        "difficulty": "NORMAL",
+        "skinId": "emerald",
+        "weaponId": "spread",
+        "timestamp": 1791992652661,
+        "station": "TITAN-DECK"
+      },
+      {
+        "id": "seed-3-2026-10-14",
+        "userName": "SOLAR_VORTEX",
+        "score": 8420,
+        "difficulty": "HARD",
+        "skinId": "gold",
+        "weaponId": "missile",
+        "timestamp": 1791989772661,
+        "station": "SOLAR-OUTPOST"
+      },
+      {
+        "id": "seed-4-2026-10-14",
+        "userName": "VALKYRIE_9",
+        "score": 6750,
+        "difficulty": "NORMAL",
+        "skinId": "blue",
+        "weaponId": "laser",
+        "timestamp": 1791985092661,
+        "station": "NEBULA-STATION"
+      },
+      {
+        "id": "seed-5-2026-10-14",
+        "userName": "NEBULA_DRIFTER",
+        "score": 5120,
+        "difficulty": "NORMAL",
+        "skinId": "green",
+        "weaponId": null,
+        "timestamp": 1791981852661,
+        "station": "EUROPA-GATE"
+      },
+      {
+        "id": "seed-6-2026-10-14",
+        "userName": "STAR_FOX_7",
+        "score": 4310,
+        "difficulty": "NORMAL",
+        "skinId": "pink",
+        "weaponId": "spread",
+        "timestamp": 1791978612661,
+        "station": "ALPHA-CENTAURI"
+      },
+      {
+        "id": "seed-7-2026-10-14",
+        "userName": "TITAN_PILOT",
+        "score": 3690,
+        "difficulty": "EASY",
+        "skinId": "red",
+        "weaponId": "missile",
+        "timestamp": 1791975732661,
+        "station": "LUNAR-DOCK"
+      },
+      {
+        "id": "seed-8-2026-10-14",
+        "userName": "CHRONO_JET",
+        "score": 2940,
+        "difficulty": "NORMAL",
+        "skinId": "purple",
+        "weaponId": null,
+        "timestamp": 1791970692661,
+        "station": "PHOBOS-BASE"
+      },
+      {
+        "id": "seed-9-2026-10-14",
+        "userName": "ORBIT_ZERO",
+        "score": 2150,
+        "difficulty": "EASY",
+        "skinId": "blue",
+        "weaponId": null,
+        "timestamp": 1791967452661,
+        "station": "MARS-SURFACE"
+      },
+      {
+        "id": "seed-10-2026-10-14",
+        "userName": "PHANTOM_WING",
+        "score": 1820,
+        "difficulty": "NORMAL",
+        "skinId": "red",
+        "weaponId": "laser",
+        "timestamp": 1791962412661,
+        "station": "KUIPER-RELAY"
+      }
+    ]
+  },
+  "yesterdayChampions": {
+    "2026-10-13": {
+      "userName": "STELLAR_PHOENIX",
+      "score": 15420,
+      "date": "2026-10-13",
+      "skinId": "purple",
+      "station": "ORBITAL-7"
+    }
+  }
+}
