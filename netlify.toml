@@ -1,0 +1,18 @@
+# Netlify config for the Astro Rocket Vite SPA in ./astro-rocket
+#
+# This deploys the frontend only. The daily leaderboard API and the
+# multiplayer WebSockets need the Node server (use the Docker image for
+# full functionality) - the game itself runs fine as a static site.
+
+[build]
+  base = "astro-rocket"
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

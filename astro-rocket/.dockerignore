@@ -1,0 +1,27 @@
+# Dependencies and build output (recreated inside the image)
+node_modules
+dist
+dist-ssr
+
+# VCS and editor files
+.git
+.gitignore
+.vscode
+.idea
+
+# Local environment and secrets
+.env
+.env.*
+*.local
+
+# Local/runtime data (persist via a volume mounted at /app/data)
+leaderboard_data.json
+
+# AI Studio / tooling artifacts not needed to build
+.aistudio
+migrated_prompt_history
+
+# Docs and container config (not needed inside the image)
+README.md
+Dockerfile
+.dockerignore

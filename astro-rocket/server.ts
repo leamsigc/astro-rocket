@@ -1,7 +1,6 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { WebSocketServer } from "ws";
 import http from "http";
 
@@ -17,7 +16,13 @@ interface LeaderboardRecord {
   station: string;
 }
 
-const LEADERBOARD_FILE = path.join(process.cwd(), "leaderboard_data.json");
+const DATA_DIR = process.env.DATA_DIR || process.cwd();
+const LEADERBOARD_FILE = path.join(DATA_DIR, "leaderboard_data.json");
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch {
+  // Directory already exists or cannot be created; leaderboard persistence degrades gracefully.
+}
 
 function getTodayUtcString(): string {
   return new Date().toISOString().split("T")[0];
@@ -184,7 +189,7 @@ const leaderboardDb = loadLeaderboardDb();
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   const server = http.createServer(app);
 
   app.use(express.json({ limit: '10mb' }));
@@ -546,6 +551,7 @@ export function removeStyle(id) {
 `);
     });
 
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -560,7 +566,9 @@ export function removeStyle(id) {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    // SPA fallback: Express 5 no longer accepts the bare '*' pattern,
+    // so use a catch-all middleware instead.
+    app.use((_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

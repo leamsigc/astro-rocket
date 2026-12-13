@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "cd astro-rocket && npm ci",
+  "buildCommand": "cd astro-rocket && npm run build",
+  "outputDirectory": "astro-rocket/dist",
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+}
